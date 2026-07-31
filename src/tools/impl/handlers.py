@@ -499,7 +499,7 @@ def _handle_knowledge_edit(name: str, args: dict, book_id: str) -> str:
 
         # Auto-generate stable phase_key if caller didn't supply one.
         phase_key = args.get("phase_key", "") or (
-            f"arc{sum(1 for s in kb.list_snapshots(character_entity_id=entity.id) if s.phase) + 1}"
+            f"arc{sum(1 for s in kb.list_snapshots(character_id=entity.id) if s.phase) + 1}"
         )
         # New phases default to "current" — phase selection is order-based
         # (is_current / time_order) and decoupled from chapters, so the latest
@@ -508,7 +508,7 @@ def _handle_knowledge_edit(name: str, args: dict, book_id: str) -> str:
         description = args.get("description", "") or ""
 
         # time_order = previous max + 1, so the new phase sorts after existing ones.
-        existing = kb.list_snapshots(character_entity_id=entity.id)
+        existing = kb.list_snapshots(character_id=entity.id)
         next_order = (max((s.time_order for s in existing), default=-1) + 1) if existing else 0
 
         import uuid as _uuid
@@ -528,7 +528,7 @@ def _handle_knowledge_edit(name: str, args: dict, book_id: str) -> str:
             is_current=is_current,
         )
         kb.add_snapshot(snap)
-        arc_count = sum(1 for s in kb.list_snapshots(character_entity_id=entity.id) if s.phase)
+        arc_count = sum(1 for s in kb.list_snapshots(character_id=entity.id) if s.phase)
         suffix = " (当前阶段)" if is_current else ""
         return (
             f"已为角色「{entity.name}」创建阶段「{phase_name}」"
