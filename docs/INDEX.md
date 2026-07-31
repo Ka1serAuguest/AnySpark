@@ -2,8 +2,11 @@
 
 本目录包含项目的全部技术文档。以下为各文档的用途和目标读者。
 
+> 🚀 **新接手者从 [ONBOARDING.md](ONBOARDING.md) 开始**（30 分钟上手：代码地图/铁律/已知问题），不要从头读完全部文档。
+
 | 文档 | 目标读者 | 内容 |
 |------|----------|------|
+| [ONBOARDING.md](ONBOARDING.md) | **新接手者（先读这个）** | 30分钟上手：启动/代码地图/10条铁律/已知问题 |
 | [README.md](../README.md) | 所有人 | 项目概述、功能特性、快速开始、配置说明、API 文档、数据目录说明 |
 | [CHANGELOG.md](../CHANGELOG.md) | 所有人 | 版本变更日志，记录所有重要新增/修复/重构 |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | 贡献者 | 贡献指南：开发环境、代码规范、提交流程、测试要求 |
@@ -14,8 +17,10 @@
 | [FRONTEND.md](FRONTEND.md) | 前端开发者 | 前端架构设计、组件目录、状态管理、SSE 交互模式、开发指引 |
 | [TESTING.md](TESTING.md) | 贡献者 | 测试分层策略、运行命令、编写规范、Mock 模式 |
 | [EXTENDING.md](EXTENDING.md) | 开发者 | 扩展开发指南：插件系统、YAML 技能、文风模板、评审员自定义 |
-| [ROADMAP.md](ROADMAP.md) | 项目经理、贡献者 | 开发路线图（历史规划）与版本历史（v4-v12 实施记录） |
+| [BASELINE.md](BASELINE.md) | 开发者 | 重构基线：测试/覆盖率/lint 实测数字，重构行为的对照锚 |
+| [FRONTEND_AUDIT.md](FRONTEND_AUDIT.md) | 前端开发者 | 前端架构审计：api.ts 单体/巨型组件/SSE 分散三债务点 |
 | [IMPROVEMENTS.md](IMPROVEMENTS.md) | 贡献者 | 改进跟踪 (36/36 项已完成)，变更日志与新增文件清单 |
+| [archive/](archive/) | 历史 | 归档文档（ROADMAP/CLI_TEST_PLAN/MULTI_GENRE_ROADMAP/发布笔记）——历史记录保留不更新 |
 
 ## 阅读顺序建议
 

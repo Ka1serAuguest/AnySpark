@@ -16,11 +16,13 @@ import logging
 import traceback
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Any, cast
 
 from .agent_context import AgentContext
 from .compaction import handle_context_overflow, needs_compaction, prune_stale_tool_results
 from .config import config
+from .flows import RESULT_FLOWS
 from .hallucination import detect_hallucination
 from .llm_client import (
     LLMResponse,
@@ -29,9 +31,11 @@ from .llm_client import (
     llm_book_context,
     model_for,
 )
+from .loop_event import LoopEvent
 from .loop_state import LoopState
 from .parts import ChapterDiffPart, ReasoningPart, TextPart, ToolCallPart, ToolResultPart
 from .permissions import permission_manager
+from .question import _await_answer
 from .question import manager as question_manager
 from .retry import calculate_delay, is_context_overflow, is_retryable
 from .session_state import BusyError, CancelledError, RunHandle, run_state
@@ -110,25 +114,17 @@ def _extract_last_tool_summary(messages: list[dict]) -> str:
         if msg.get("role") == "tool":
             content = msg.get("content", "")
             if content and not _is_trivial_done(content):
-                return content[:800]
+                return cast(str, content[:800])
     # Fallback: return last tool message even if trivial
     for msg in reversed(messages):
         if msg.get("role") == "tool":
             content = msg.get("content", "")
             if content:
-                return content[:500]
+                return cast(str, content[:500])
     return ""
 
 
 @dataclass
-class LoopEvent:
-    type: str
-    data: dict = field(default_factory=dict)
-
-    def to_sse(self) -> dict:
-        return {"event": self.type, "data": json.dumps(self.data, ensure_ascii=False)}
-
-
 @dataclass
 class AgentConfig:
     agent_type: str = "write"
@@ -162,7 +158,7 @@ class AgentConfig:
     @property
     def task_label(self) -> str:
         defaults = config.agent.per_type.get(self.agent_type, {})
-        return defaults.get("task_label", "general")
+        return cast(str, defaults.get("task_label", "general"))
 
 
 async def run_agent_loop(
@@ -296,9 +292,9 @@ async def _loop_inner(
             handle.check_cancelled()
             state.advance_round()
 
-            # A message sent while this run was busy is steering input, not a
-            # promise for some future request.  Drain it before every LLM call
-            # so the current loop actually consumes what the UI said was queued.
+            # Messages sent while this run is busy are steering input for the
+            # active run. Consume them before the next LLM call instead of
+            # leaving the UI permanently stuck on "消息已排队".
             queued_inputs = await run_state.drain_queued(session_id)
             if queued_inputs:
                 _inject_queued_inputs(messages, queued_inputs)
@@ -435,10 +431,8 @@ async def _loop_inner(
 
                 final_text = (response.content or "").strip()
 
-                # Close the race where a steering message arrives while the
-                # model is producing its terminal answer.  Preserve that
-                # answer in context, inject the new user instruction, and keep
-                # the SAME run alive instead of leaving an orphan queue item.
+                # Close the race where steering input arrives while the model
+                # is producing its terminal answer. Keep the same run alive.
                 await asyncio.sleep(0)
                 queued_inputs = await run_state.drain_queued(session_id)
                 if queued_inputs:
@@ -778,7 +772,7 @@ async def _stream_llm_with_retry(
     agent_config: AgentConfig,
     handle: RunHandle,
     state: LoopState,
-) -> AsyncGenerator[tuple[str, object], None]:
+) -> AsyncGenerator[tuple[str, Any], None]:
     """Stream one LLM call with retry for transient errors.
 
     Retry policy:
@@ -878,7 +872,13 @@ def _extract_exception(error_str: str | None) -> Exception | None:
     return Exception(error_str)
 
 
-async def _stream_llm_response(messages, tools, agent_config: AgentConfig, handle, temperature: float | None = None):
+async def _stream_llm_response(
+    messages,
+    tools,
+    agent_config: AgentConfig,
+    handle,
+    temperature: float | None = None,
+) -> AsyncGenerator[tuple[str, Any], None]:
     response = LLMResponse()
     streamed_text = ""
     queue: asyncio.Queue = asyncio.Queue()
@@ -1110,17 +1110,17 @@ async def _handle_tool_calls(
             for t in gather_tasks:
                 t.cancel()
             raise
-        for p, result in zip(parallel_tasks, results, strict=False):
+        for p, res in zip(parallel_tasks, results, strict=False):
             tc = p["tc"]
-            if isinstance(result, BaseException):
-                if isinstance(result, asyncio.CancelledError):
+            if isinstance(res, BaseException):
+                if isinstance(res, asyncio.CancelledError):
                     raise
-                result = f"工具 {tc.name} 出错: {str(result)[:100]}"
-            elif isinstance(result, Exception):
-                result = f"工具 {tc.name} 出错: {str(result)[:100]}"
-            async for ev in _process_tool_result(tc, result, agent_config, state, messages):
+                res = f"工具 {tc.name} 出错: {str(res)[:100]}"
+            elif isinstance(res, Exception):
+                res = f"工具 {tc.name} 出错: {str(res)[:100]}"
+            async for ev in _process_tool_result(tc, res, agent_config, state, messages):
                 yield ev
-            _collect_result_parts(tc, result, state, messages)
+            _collect_result_parts(tc, res, state, messages)
 
     # Treat one assistant tool-call response as an atomic protocol batch.
     # This also backfills calls skipped by cancellation/terminal tools before
@@ -1232,10 +1232,24 @@ async def _prepare_tool_calls(
                 )
                 yield LoopEvent(type="question", data={"id": q_req.id, "questions": q_req.questions})
                 confirmed = await _await_answer(q_req.id)
-                if not confirmed:
-                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": f"用户取消了 {tc.name}。"})
+                if confirmed != "confirmed":
+                    state.consecutive_confirm_cancels += 1
+                    if confirmed == "timeout":
+                        msg = (
+                            f"权限确认超时（5分钟未收到回复），已跳过 {tc.name}。"
+                            "这不是用户取消，只是没有及时点击确认。若确需执行请重新发起。"
+                        )
+                    else:
+                        msg = f"用户取消了 {tc.name}。"
+                    if state.consecutive_confirm_cancels >= 2:
+                        msg += (
+                            f"\n⚠ 注意：已连续 {state.consecutive_confirm_cancels} 次确认被取消/超时。"
+                            "请停止反复尝试同一修改，直接向用户简要说明当前情况并询问下一步指示。"
+                        )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": msg})
                     processed_ids.add(tc.id)
                     continue
+                state.consecutive_confirm_cancels = 0
                 permission_manager.approve_once(tc.name)
 
             if tc.name in FULL_CHAPTER_GENERATION_TOOLS:
@@ -1291,25 +1305,6 @@ async def _prepare_tool_calls(
                 )
 
 
-async def _await_answer(question_id: str) -> bool:
-    try:
-        # Check every 10s for cancellation instead of blocking 300s straight
-        remaining = 300
-        while remaining > 0:
-            chunk = min(10, remaining)
-            try:
-                answers = await asyncio.wait_for(question_manager.wait_for_answer(question_id), timeout=chunk)
-                return bool(answers and answers[0] and "确认" in answers[0][0])
-            except TimeoutError:
-                remaining -= chunk
-                await asyncio.sleep(0)  # yield to allow cancellation
-        return False
-    except asyncio.CancelledError:
-        raise  # Let cancellation propagate normally
-    except Exception:
-        return False
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Unified tool-result processor (deduplicates streaming / parallel branches)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1322,174 +1317,35 @@ async def _process_tool_result(
     state: LoopState,
     messages: list[dict],
 ) -> AsyncGenerator[LoopEvent, None]:
-    """Handle every special result type (plot_cards / writing_result /
-    task_list / patch_result / review_result / question / default) for BOTH
-    streaming and parallel tools, then append the tool message."""
+    """Dispatch every special result type to its domain flow, then append the
+    tool message and emit chapter/terminal events.
+
+    Domain logic lives in ``core/flows`` (RESULT_FLOWS dispatch table); this
+    function only orchestrates: dispatch → yield flow events → unified tail.
+    """
     state.metrics.tool_calls += 1
     tool_name = tc.name if hasattr(tc, "name") else str(tc)
     state.metrics.tool_names[tool_name] = state.metrics.tool_names.get(tool_name, 0) + 1
-    result_str: str
+    result_str = ""
     terminal: str | None = None
     chapter_updated = False
 
-    if isinstance(result, dict) and result.get("type") == "plot_cards":
-        cards = result.get("cards", [])
-        q_req = question_manager.create_question(
-            [
-                {
-                    "question": "选择一个剧情方向",
-                    "header": "剧情走向",
-                    "options": [{"label": c.get("title", ""), "description": c.get("description", "")} for c in cards],
-                    "card_type": "plot_cards",
-                    "cards": cards,
-                    "context_summary": result.get("context_summary", ""),
-                    "custom": True,
-                }
-            ],
-            agent_config.book_id,
-        )
-        yield LoopEvent(
-            type="plot_cards",
-            data={
-                "id": q_req.id,
-                "context_summary": result.get("context_summary", ""),
-                "cards": cards,
-                "instruction": result.get("instruction", ""),
-            },
-        )
-        try:
-            answers = await asyncio.wait_for(question_manager.wait_for_answer(q_req.id), timeout=300)
-            selected_text = answers[0][0] if answers and answers[0] else "用户未选择"
-        except TimeoutError:
-            selected_text = "用户超时未选择"
-        except (ValueError, IndexError, KeyError):
-            selected_text = "用户拒绝了所有选项，请重新构思方向"
-        result_str = f"用户的剧情方向选择: {selected_text}\n\n请根据用户选择继续。"
+    if isinstance(result, dict) and result.get("type") in RESULT_FLOWS:
+        flow = RESULT_FLOWS[result["type"]]
+        events, result_str, chapter_updated, terminal = await flow(result, agent_config.book_id)
+        for ev in events:
+            yield ev
+        # Small state side-effects that depend on loop state (not flow-able).
+        if result["type"] == "task_list":
+            tl_id = result.get("task_list_id", "")
+            if tl_id:
+                state.active_task_list_id = tl_id
+        elif result["type"] == "writing_result" and result.get("saved"):
+            from .tool_meta import FULL_CHAPTER_GENERATION_TOOLS
 
-    elif isinstance(result, dict) and result.get("type") == "autopilot_plan":
-        task_id = result.get("task_id", "")
-        plan_summary = result.get("plan_summary", "")
-        chapters = result.get("chapters", [])
-        audit_mode = result.get("audit_mode", "soft")
-        ch_list = "、".join(f"第{c['index']}章{c.get('title', '')}" for c in chapters[:5])
-        confirm_msg = (
-            f"是否启动 Autopilot 自主写作？\n\n"
-            f"计划: {plan_summary}\n"
-            f"章节: {ch_list}{'...' if len(chapters) > 5 else ''}\n"
-            f"模式: {audit_mode}\n\n"
-            f"启动后将在后台逐章执行，您可随时暂停/取消。"
-        )
-        q_req = question_manager.create_question(
-            [
-                {
-                    "question": confirm_msg,
-                    "header": "启动 Autopilot",
-                    "options": [
-                        {"label": "确认启动", "description": "开始执行写作计划"},
-                        {"label": "取消", "description": "不启动 Autopilot"},
-                    ],
-                    "custom": False,
-                }
-            ],
-            agent_config.book_id,
-        )
-        yield LoopEvent(type="question", data={"id": q_req.id, "questions": q_req.questions})
-        confirmed = await _await_answer(q_req.id)
-        if confirmed:
-            from core.autopilot_runner import autopilot as ap
-
-            ok = await ap.confirm_start(task_id)
-            if ok:
-                result_str = (
-                    f"Autopilot 已启动！\n\n"
-                    f"任务ID: {task_id}\n"
-                    f"计划: {plan_summary}\n"
-                    f"模式: {audit_mode}\n\n"
-                    f"后台执行中，可在右侧面板监控进度。完成后会自动通知。"
-                )
-            else:
-                result_str = "Autopilot 启动失败，请重试。"
-        else:
-            result_str = "用户取消了 Autopilot 启动。如需调整参数，请重新发起。"
-            from core.task_queue import task_queue as tq
-
-            tq.cancel_task(task_id)
-
-    elif isinstance(result, dict) and result.get("type") == "writing_result":
-        from .tool_meta import FULL_CHAPTER_GENERATION_TOOLS
-
-        saved = bool(result.get("saved"))
-        if saved:
             if tool_name in FULL_CHAPTER_GENERATION_TOOLS:
                 state.chapter_write_completed = True
                 state.chapter_write_tool = tool_name
-        error_text = result.get("error", "") or ("" if saved else result.get("text", ""))
-        yield LoopEvent(
-            type="writing_end",
-            data={
-                "chapter_id": result.get("chapter_id", ""),
-                "chapter_title": result.get("chapter_title", ""),
-                "word_count": result.get("word_count", 0),
-                "saved": saved,
-                "partial": bool(result.get("partial")),
-                "error": str(error_text)[:300],
-            },
-        )
-        result_str = result.get("text", "") or result.get("error", "")
-
-    elif isinstance(result, dict) and result.get("type") == "task_list":
-        yield LoopEvent(type="task_list", data={"items": result.get("items", [])})
-        # Track the active task list ID for terminal-branch completeness check
-        tl_id = result.get("task_list_id", "")
-        if tl_id:
-            state.active_task_list_id = tl_id
-        result_str = result.get("text", "")
-
-    elif isinstance(result, dict) and result.get("type") == "patch_result":
-        if not result.get("error"):
-            yield LoopEvent(
-                type="patch_result",
-                data={
-                    "chapter_id": result.get("chapter_id", ""),
-                    "chapter_title": result.get("chapter_title", ""),
-                    "operations": result.get("operations", []),
-                    "patched_count": result.get("patched_count", 0),
-                    "total_count": result.get("total_count", 0),
-                    "word_count": result.get("word_count", 0),
-                },
-            )
-        result_str = result.get("text", "") or result.get("error", "")
-
-    elif isinstance(result, dict) and result.get("type") == "review_result":
-        result_str = result.get("text", "")
-        chapter_updated = True
-        terminal = result_str
-
-    elif isinstance(result, dict) and result.get("type") == "question":
-        # ask_user tool — display a question popup on the frontend and block
-        # until the user answers. Without this, the ask_user result is just a
-        # JSON string the LLM sees but the user never gets a popup, causing the
-        # agent to end prematurely ("didn't ask the user, just stopped").
-        qs = result.get("questions", [])
-        if qs:
-            q_req = question_manager.create_question(qs, agent_config.book_id)
-            yield LoopEvent(type="question", data={"id": q_req.id, "questions": q_req.questions})
-            try:
-                answers = await asyncio.wait_for(question_manager.wait_for_answer(q_req.id), timeout=300)
-            except TimeoutError:
-                answers = [["用户超时未回复"]]
-            except Exception:
-                answers = [["用户拒绝了提问"]]
-            # Format answers as a readable string for the LLM
-            answer_parts = []
-            for i, q in enumerate(qs):
-                q_text = q.get("question", f"问题{i + 1}")
-                ans = answers[i] if i < len(answers) else ["未回复"]
-                answer_parts.append(f"Q: {q_text}\nA: {', '.join(ans)}")
-            result_str = "用户回答:\n" + "\n\n".join(answer_parts)
-        else:
-            result_str = "无问题"
-
     else:
         from .tool_meta import FULL_CHAPTER_GENERATION_TOOLS
 
@@ -1545,12 +1401,7 @@ def _append_user_hint(messages: list[dict], content: str) -> None:
 
 
 def _inject_queued_inputs(messages: list[dict], queued_inputs) -> None:
-    """Inject queued user turns with an explicit, non-system provenance.
-
-    Keeping every queued turn separate preserves ordering and makes it clear
-    that these are later user corrections which override conflicting earlier
-    instructions without pretending to be tool output.
-    """
+    """Inject queued user turns in order as explicit later corrections."""
     for item in queued_inputs:
         mode_note = f" 模式={item.mode}" if getattr(item, "mode", "") else ""
         messages.append(

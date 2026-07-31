@@ -69,9 +69,9 @@ def _handle_volume(name: str, args: dict, book_id: str) -> str:
         volumes = json_store.load_volumes(book_id)
         chapters = json_store.load_chapters(book_id)
         chapter_map = {c["id"]: json_store._chapter_view(c).get("title", "") for c in chapters}
-        grouped_ids = set()
+        grouped_ids: set[str] = set()
         for v in volumes:
-            grouped_ids.update(v.get("chapters", []))
+            grouped_ids.update(str(cid) for cid in v.get("chapters", []))
 
         if not volumes:
             return "当前书籍还没有分卷。使用 create_volume 创建第一个分卷。"
@@ -80,14 +80,14 @@ def _handle_volume(name: str, args: dict, book_id: str) -> str:
         from collections import Counter
 
         title_counts = Counter(v.get("title", "") for v in volumes)
-        duplicates = {t: c for t, c in title_counts.items() if c > 1}
+        duplicates = {t: cnt for t, cnt in title_counts.items() if cnt > 1}
 
         lines = [f"# 分卷结构 ({len(volumes)} 卷)\n"]
         if duplicates:
             lines.append("⚠️ 警告: 存在同名分卷，请使用 delete_volume 清理重复项：")
-            for t, c in duplicates.items():
+            for t, cnt in duplicates.items():
                 dup_ids = [v["id"] for v in volumes if v.get("title") == t]
-                lines.append(f"  - 「{t}」重复 {c} 次 (IDs: {', '.join(dup_ids)})")
+                lines.append(f"  - 「{t}」重复 {cnt} 次 (IDs: {', '.join(dup_ids)})")
             lines.append("")
 
         for v in sorted(volumes, key=lambda x: x.get("order", 0)):
@@ -335,9 +335,9 @@ def _handle_materials(name: str, args: dict, book_id: str) -> str:
                 ]
                 if matching:
                     lines.append(f"## {ref_book.get('title', ref_id)}")
-                    for e in matching[:10]:
-                        data_preview = ", ".join(f"{k}: {str(v)[:30]}" for k, v in list(e.data.items())[:4] if v)
-                        lines.append(f"- **{e.name}** [{e.type}]")
+                    for ent in matching[:10]:
+                        data_preview = ", ".join(f"{k}: {str(v)[:30]}" for k, v in list(ent.data.items())[:4] if v)
+                        lines.append(f"- **{ent.name}** [{ent.type}]")
                         if data_preview:
                             lines.append(f"  {data_preview}")
                     found += len(matching)
@@ -379,8 +379,8 @@ def _handle_materials(name: str, args: dict, book_id: str) -> str:
             matching = [e for e in entities if entity_name.lower() in e.name.lower()]
             ref_kb.close()
             if matching:
-                names = ", ".join(e.name for e in matching[:10])
-                return f"未找到精确匹配 '{entity_name}'。可能的匹配: {names}"
+                match_names = ", ".join(ent.name for ent in matching[:10])
+                return f"未找到精确匹配 '{entity_name}'。可能的匹配: {match_names}"
             return f"参考书「{ref_book.get('title', ref_book_id)}」中未找到实体: {entity_name}"
 
         # Build the new entity (copy with new ID, optionally modified)
@@ -562,7 +562,7 @@ def _handle_knowledge_edit(name: str, args: dict, book_id: str) -> str:
         try:
             kb.delete_timeline_event(eid)
         except Exception:
-            logger.warning("Failed to delete timeline event %s from Neo4j (may already be removed)", eid)
+            logger.warning("Failed to delete timeline event %s from the graph store (may already be removed)", eid)
         return f"已删除时间线事件 (id: {eid})"
 
     elif name == "delete_foreshadow":
@@ -571,7 +571,7 @@ def _handle_knowledge_edit(name: str, args: dict, book_id: str) -> str:
             return "错误: 需要 foreshadow_id 参数"
         kb = GraphStore(book_id)
         kb.init_schema()
-        kb._run("MATCH (f:Fore {id: $id, project_id: $pid}) DETACH DELETE f", {"id": fid, "pid": book_id})
+        kb._run("DELETE FROM foreshadows WHERE id=? AND project_id=?", (fid, book_id))
         return f"已删除伏笔 (id: {fid})"
 
     elif name == "plan_foreshadow":

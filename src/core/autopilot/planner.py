@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+from typing import cast
 
 from ..task_queue import PersistentTask, TaskStep
 from .config import INTENT_PATTERNS, AutopilotConfig, PlanIntent
@@ -52,7 +53,7 @@ def _classify_intent(instruction: str, book_state: dict) -> PlanIntent:
     scores = {}
     for intent_type, pattern in INTENT_PATTERNS.items():
         score = 0
-        for kw in pattern["keywords"]:
+        for kw in cast(list[str], pattern.get("keywords", [])):
             # Support regex patterns (e.g., "第.*章.*改")
             if ".*" in kw:
                 if re.search(kw, instruction):
@@ -141,10 +142,10 @@ def _classify_intent(instruction: str, book_state: dict) -> PlanIntent:
         chapter_indices=chapter_indices,
         skip_indices=skip_indices,
         ref_book_id=ref_book_id,
-        requires_outline=pattern.get("requires_outline", False),
-        requires_writing=pattern.get("requires_writing", False),
-        requires_edit=pattern.get("requires_edit", False),
-        requires_analysis=pattern.get("requires_analysis", False),
+        requires_outline=bool(pattern.get("requires_outline", False)),
+        requires_writing=bool(pattern.get("requires_writing", False)),
+        requires_edit=bool(pattern.get("requires_edit", False)),
+        requires_analysis=bool(pattern.get("requires_analysis", False)),
         sequential_dependency=sequential,
         priority_notes="",
     )
@@ -358,8 +359,8 @@ class AutopilotPlanner:
         def chapter_content(chapter: dict) -> str:
             """Read both versioned storage rows and legacy/import test rows."""
             if chapter.get("versions") and chapter.get("id"):
-                return json_store._chapter_view(chapter).get("content", "")
-            return str(chapter.get("content", "") or "")
+                return cast(str, json_store._chapter_view(chapter).get("content", ""))
+            return cast(str, chapter.get("content", "") or "")
 
         return {
             "existing_indices": existing_indices,

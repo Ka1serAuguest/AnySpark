@@ -27,7 +27,7 @@ def _unsupported_work_titles(text: str, evidence: str) -> list[str]:
 # In EXE: resources live under sys._MEIPASS
 # In dev:  resources live under PROJECT_ROOT
 if getattr(sys, "frozen", False):
-    SYSTEM_REVIEWERS_DIR = Path(sys._MEIPASS) / "reviewers"
+    SYSTEM_REVIEWERS_DIR = Path(getattr(sys, "_MEIPASS", "")) / "reviewers"
 else:
     SYSTEM_REVIEWERS_DIR = PROJECT_ROOT / "reviewers"
 USER_REVIEWERS_DIR = DATA_DIR / "reviewers"
@@ -95,6 +95,7 @@ class ReviewReport:
     top_suggestions: list[str] = field(default_factory=list)
     individual_reviews: list[dict] = field(default_factory=list)
     reviewer_count: int = 0
+    _pending_tasks: dict = field(default_factory=dict)
 
 
 class ReviewPanel:

@@ -41,7 +41,7 @@ def get_knowledge_summary(book_id: str):
     relations = kb.list_relations()
     foreshadows = kb.list_foreshadows()
 
-    by_type = {}
+    by_type: dict[str, list[dict]] = {}
     for e in entities:
         by_type.setdefault(e.type, []).append({"id": e.id, "name": e.name, "aliases": e.aliases, "data": e.data})
 
@@ -320,12 +320,8 @@ def update_relation(book_id: str, relation_id: str, update: RelationUpdate):
     if update.label:
         data["label"] = update.label
     kb._run(
-        """
-        MATCH ()-[r {id: $rid, project_id: $pid}]->()
-        SET r.data = $data
-        RETURN r
-    """,
-        {"rid": relation_id, "pid": book_id, "data": json.dumps(data, ensure_ascii=False)},
+        "UPDATE relations SET data=? WHERE id=? AND project_id=?",
+        (json.dumps(data, ensure_ascii=False), relation_id, book_id),
     )
     return {"ok": True}
 
@@ -431,7 +427,7 @@ def match_foreshadow_resolutions(book_id: str):
 @router.delete("/books/{book_id}/foreshadows/{fs_id}")
 def delete_foreshadow(book_id: str, fs_id: str):
     kb = get_store(book_id)
-    kb._run("MATCH (f:Fore {id: $id, project_id: $pid}) DETACH DELETE f", {"id": fs_id, "pid": book_id})
+    kb._run("DELETE FROM foreshadows WHERE id=? AND project_id=?", (fs_id, book_id))
     return {"ok": True}
 
 
@@ -453,15 +449,15 @@ def clear_all_knowledge(book_id: str):
     stats = {"entities": 0, "timeline": 0, "foreshadows": 0, "snapshots": 0}
     # Clear timeline first (has INVOLVES edges)
     stats["timeline"] = kb.clear_all_timeline_events()
-    # Clear snapshots
-    r = kb._run("MATCH (s:Snapshot {project_id: $pid}) DETACH DELETE s RETURN count(s) as cnt", {"pid": book_id})
-    stats["snapshots"] = r[0]["cnt"] if r else 0
-    # Clear foreshadows
-    r = kb._run("MATCH (f:Fore {project_id: $pid}) DETACH DELETE f RETURN count(f) as cnt", {"pid": book_id})
-    stats["foreshadows"] = r[0]["cnt"] if r else 0
-    # Clear entities (DETACH DELETE also removes all their relations)
-    r = kb._run("MATCH (e:Entity {project_id: $pid}) DETACH DELETE e RETURN count(e) as cnt", {"pid": book_id})
-    stats["entities"] = r[0]["cnt"] if r else 0
+    # Clear snapshots / foreshadows / entities (relations first due to FK)
+    for tbl in ("snapshots", "foreshadows"):
+        r = kb._run(f"SELECT COUNT(*) c FROM {tbl} WHERE project_id=?", (book_id,))
+        kb._run(f"DELETE FROM {tbl} WHERE project_id=?", (book_id,))
+        stats[tbl] = r[0]["c"] if r else 0
+    r = kb._run("SELECT COUNT(*) c FROM entities WHERE project_id=?", (book_id,))
+    kb._run("DELETE FROM relations WHERE project_id=?", (book_id,))
+    kb._run("DELETE FROM entities WHERE project_id=?", (book_id,))
+    stats["entities"] = r[0]["c"] if r else 0
     return {"ok": True, "stats": stats}
 
 
@@ -478,7 +474,7 @@ def import_spark_archive(book_id: str):
     if not archive_path.exists():
         raise HTTPException(404, f"归档文件不存在: {archive_path}")
     try:
-        stats = import_spark(book_id, archive_path)
+        stats = import_spark(book_id, str(archive_path))
         return {"ok": True, "stats": stats}
     except Exception as e:
         raise HTTPException(500, f"导入失败: {e}")
@@ -703,7 +699,7 @@ def get_link_prediction(book_id: str, response: Response, top_n: int = 20):
 
 @router.get("/books/{book_id}/graph/timeline")
 def get_graph_timeline(book_id: str):
-    """Return timeline data from Neo4j for TimelineView.
+    """Return timeline data from the graph store for TimelineView.
 
     Format: {tracks: [{id, name, color}], events: [{id, track_id, label, time_label, description, chapter_ref, order, characters}]}
     """
@@ -713,7 +709,7 @@ def get_graph_timeline(book_id: str):
 
 @router.get("/books/{book_id}/graph/location-map")
 def get_graph_location_map(book_id: str):
-    """Return location map data from Neo4j for WorldMap.
+    """Return location map data from the graph store for WorldMap.
 
     Format: {nodes: [{id, name, type, description, parent}], connections: [{from, to, type, label}]}
     """
@@ -758,7 +754,7 @@ class TemporalRelationRequest(BaseModel):
     from_id: str
     to_id: str
     rel_type: str
-    since_chapter: int
+    since_chapter: str
 
 
 @router.post("/books/{book_id}/graph/temporal-relation")
@@ -910,7 +906,7 @@ def graph_search_endpoint(book_id: str, req: GraphSearchRequest):
         "results": [
             {
                 "sub_question": r.sub_question,
-                "cypher": r.cypher,
+                "sql": r.sql,
                 "explanation": r.explanation,
                 "rows": r.rows[:10],
                 "total_rows": len(r.rows),
